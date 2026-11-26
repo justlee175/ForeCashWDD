@@ -1,75 +1,151 @@
-<?php
-/* ForeCash Assistant: chatbot berbasis aturan.
-   Menerima POST {pesan, csrf} dari assets/js/chatbot.js dan membalas JSON {jawaban}.
-   Jawaban dihitung dari data pengguna yang sedang login. */
-require_once __DIR__ . '/../includes/functions.php';
-require_once __DIR__ . '/../includes/report.php';
+// ForeCash Assistant: chatbot berbasis aturan (tanpa AI API).
+// Port dari jawab_bot() di php-version/api/chatbot.php.
+// Cara kerja: 1) cari kata kunci di pertanyaan -> tentukan "intent"
+//             2) ambil data user yang dibutuhkan intent itu -> susun jawaban.
+// Format jawaban: **tebal**, [teks link](/halaman), dan baris baru (\n).
+// Bagian ini murni (tanpa database) dan diuji di tests/chatbot.test.ts.
+import { rupiah } from './format.ts'
+import { tgl } from './tanggal.ts'
+import type { Forecast } from './forecast.ts'
 
-$user = current_user();
-if (!$user || $user['role'] !== 'mahasiswa') json_out(['error' => 'Silakan login sebagai mahasiswa.'], 401);
-if ($_SERVER['REQUEST_METHOD'] !== 'POST' || !hash_equals(csrf_token(), $_POST['csrf'] ?? '')) json_out(['error' => 'Permintaan tidak valid.'], 400);
+export type Intent = 'saldo' | 'habis' | 'tips' | 'burn' | 'utang' | 'badge' | 'transfer' | 'struk' | 'catat' | 'sapa' | 'tidak_paham'
 
-$pesan = mb_substr(trim($_POST['pesan'] ?? ''), 0, 200);
-json_out(['jawaban' => jawab_bot($user, $pesan)]);
+/**
+ * Daftar kata kunci per intent. Urutan = prioritas (yang atas didahulukan, sama seperti versi PHP).
+ * "lemah" = intent umum yang kalah kalau ada intent lain yang cocok (mis. "cara hemat" -> tips, bukan catat).
+ */
+const ATURAN: { intent: Intent; kata: string[]; lemah?: boolean }[] = [
+  { intent: 'saldo', kata: ['saldo', 'uang aku', 'uangku', 'duit'] },
+  { intent: 'habis', kata: ['habis', 'kapan', 'runway', 'cukup', 'aman'] },
+  { intent: 'tips', kata: ['hemat', 'tips', 'saran', 'boros', 'kategori', 'paling banyak'] },
+  { intent: 'burn', kata: ['burn', 'rata-rata', 'per hari', 'harian'] },
+  { intent: 'utang', kata: ['utang', 'piutang', 'pinjam', 'nagih', 'patungan'] },
+  { intent: 'badge', kata: ['badge', 'level', 'poin', 'streak', 'pencapaian'] },
+  { intent: 'transfer', kata: ['transfer', 'wallet', 'dompet', 'gopay', 'bca', 'e-wallet'] },
+  { intent: 'struk', kata: ['struk', 'foto', 'bukti'] },
+  { intent: 'catat', kata: ['catat', 'tambah', 'input', 'cara'], lemah: true },
+  { intent: 'sapa', kata: ['halo', 'hai', 'hi', 'pagi', 'siang', 'malam'], lemah: true },
+]
 
-function jawab_bot($user, $teks) {
-    $q = mb_strtolower($teks);
-    $uid = $user['user_id'];
-    $f = forecast($uid);
-    $ada = function (...$kata) use ($q) { foreach ($kata as $k) if (str_contains($q, $k)) return true; return false; };
-
-    if ($ada('saldo', 'uang aku', 'uangku', 'duit') && !$ada('habis', 'kapan', 'cukup')) {
-        $baris = array_map(fn($w) => '• ' . e($w['nama']) . ': ' . rupiah($w['saldo']), wallets_with_balance($uid));
-        return 'Total saldomu <b>' . rupiah($f['saldo']) . '</b>.<br>' . implode('<br>', $baris);
-    }
-    if ($ada('habis', 'kapan', 'runway', 'cukup', 'aman')) {
-        if ($f['burn'] <= 0) return 'Belum ada pengeluaran yang tercatat, jadi tanggal saldo habis belum bisa diprediksi.';
-        $s = 'Dengan pengeluaran rata-rata <b>' . rupiah($f['burn']) . '/hari</b>, saldomu diperkirakan habis <b>' . tgl($f['habis']) . "</b> ({$f['runway']} hari lagi).";
-        if ($f['next']) $s .= ' Pemasukan berikutnya ' . tgl($f['next']['tanggal_perkiraan']) . ', jadi statusmu <b>' . strtoupper($f['status']) . '</b>.';
-        if ($f['status'] !== 'aman' && $f['batas_aman']) $s .= ' Supaya aman, batasi pengeluaran maksimal <b>' . rupiah($f['batas_aman']) . '/hari</b>.';
-        return $s;
-    }
-    if ($ada('hemat', 'tips', 'saran', 'boros', 'kategori', 'paling banyak')) {
-        $r = report_data($uid, date('Y-m'));
-        if (!$r['perKategori']) return 'Belum ada pengeluaran bulan ini. Mulai catat dulu, nanti aku kasih saran berdasarkan datamu.';
-        $top = $r['perKategori'][0];
-        $pct = round($top['total'] / $r['keluar'] * 100);
-        $tips = [
-            'Makan & Minum' => 'Coba bawa bekal 2–3 kali seminggu atau batasi jajan kopi.',
-            'Transportasi'  => 'Gabungkan perjalanan atau pakai transportasi umum untuk rute rutin.',
-            'Hiburan'       => 'Tentukan jatah hiburan per minggu dan catat setiap kali dipakai.',
-            'Kos / Sewa'    => 'Ini biaya tetap, jadi fokuskan penghematan di kategori lain.',
-        ][$top['kategori']] ?? 'Coba tetapkan batas khusus untuk kategori ini setiap minggu.';
-        return 'Bulan ini pengeluaran terbesarmu di <b>' . e($top['kategori']) . '</b>: ' . rupiah($top['total']) . " ($pct% dari total). $tips";
-    }
-    if ($ada('burn', 'rata-rata', 'per hari', 'harian')) {
-        return 'Burn rate-mu <b>' . rupiah($f['burn']) . "/hari</b>, dihitung dari total pengeluaran {$f['hari']} hari terakhir dibagi {$f['hari']}. Transfer antar wallet tidak ikut dihitung.";
-    }
-    if ($ada('utang', 'piutang', 'pinjam', 'nagih', 'patungan')) {
-        $d = rows("SELECT arah, COUNT(*) AS n, SUM(nominal) AS total FROM debts WHERE user_id = ? AND status = 'belum' GROUP BY arah", 'i', $uid);
-        if (!$d) return 'Tidak ada utang atau piutang yang belum lunas. Mantap!';
-        $by = array_column($d, null, 'arah');
-        return 'Piutang (teman ke kamu): <b>' . rupiah($by['piutang']['total'] ?? 0) . '</b> dari ' . ($by['piutang']['n'] ?? 0) . ' catatan.<br>'
-             . 'Utang (kamu ke teman): <b>' . rupiah($by['utang']['total'] ?? 0) . '</b> dari ' . ($by['utang']['n'] ?? 0) . ' catatan.<br>'
-             . 'Kirim pengingat lewat menu <a href="utang.php" class="underline font-bold">Utang & Patungan</a>.';
-    }
-    if ($ada('badge', 'level', 'poin', 'streak', 'pencapaian')) {
-        $g = gamify($user, $f);
-        $dapat = count(array_filter($g['badges'], fn($b) => $b['dapat']));
-        return "Kamu di <b>Level {$g['level']} · {$g['levelNama']}</b> ({$g['poin']} poin), streak <b>{$g['streak']} hari</b>, dan sudah dapat $dapat dari "
-             . count($g['badges']) . ' badge. Lihat detail di <a href="pencapaian.php" class="underline font-bold">Pencapaian</a>.';
-    }
-    if ($ada('transfer', 'wallet', 'dompet', 'gopay', 'bca', 'e-wallet')) {
-        return 'Untuk isi e-wallet dari rekening, catat sebagai <b>Transfer</b> di menu Transaksi. Cukup sekali catat, dan tidak dihitung sebagai pengeluaran sehingga burn rate tetap akurat.';
-    }
-    if ($ada('struk', 'foto', 'bukti')) {
-        return 'Saat mencatat transaksi, pilih <b>Foto struk</b> (JPG/PNG/WEBP, maks. 2 MB). Ikon struk akan muncul di riwayat dan bisa diklik untuk melihat fotonya.';
-    }
-    if ($ada('catat', 'tambah', 'input', 'cara')) {
-        return 'Buka menu <a href="transaksi.php#form" class="underline font-bold">Transaksi</a>, pilih jenis, isi nominal, kategori, dan tanggal, lalu Simpan. Wallet boleh dikosongkan, otomatis masuk ke "Utama".';
-    }
-    if ($ada('halo', 'hai', 'hi', 'pagi', 'siang', 'malam')) {
-        return 'Halo ' . e(explode(' ', $user['nama'])[0]) . '! Mau cek saldo, kapan uang habis, atau minta tips hemat?';
-    }
-    return 'Maaf, aku belum paham pertanyaan itu. Coba tanya soal <b>saldo</b>, <b>kapan uang habis</b>, <b>tips hemat</b>, <b>utang</b>, atau <b>pencapaian</b>.';
+/**
+ * Cocok per KATA, bukan per potongan huruf:
+ * - kata pendek (maks. 3 huruf, mis. "hi", "bca") harus sama persis -> "hiburan" tidak lagi dianggap "hi"
+ * - kata lain boleh diikuti imbuhan -> "uangku", "utangku", "dihemat" tetap dikenali
+ */
+function cocokKata(q: string, kata: string): boolean {
+  const k = kata.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const re = kata.length <= 3 ? new RegExp(`(^|[^a-z0-9])${k}($|[^a-z0-9])`) : new RegExp(`(^|[^a-z0-9])${k}`)
+  return re.test(q)
 }
+
+/** Semua intent yang cocok, urut prioritas. Kosong = tidak ada yang cocok. */
+export function semuaIntent(teks: string): Intent[] {
+  const q = teks.toLowerCase()
+  const ada = (kata: string[]) => kata.some((k) => cocokKata(q, k))
+  const hasil: { intent: Intent; lemah: boolean }[] = []
+
+  for (const a of ATURAN) {
+    if (!ada(a.kata)) continue
+    // "saldo cukup gak?" itu pertanyaan prediksi, bukan cek saldo (aturan lama tetap dipakai)
+    if (a.intent === 'saldo' && ada(['habis', 'kapan', 'cukup'])) continue
+    // sapaan hanya untuk pesan pendek ("pengeluaran malam hari" bukan sapaan)
+    if (a.intent === 'sapa' && q.trim().split(/\s+/).length > 4) continue
+    hasil.push({ intent: a.intent, lemah: !!a.lemah })
+  }
+  const kuat = hasil.filter((h) => !h.lemah)
+  return (kuat.length ? kuat : hasil).map((h) => h.intent)
+}
+
+/** Intent utama (yang paling atas). Dipakai kalau chatbot menjawab dengan aturan. */
+export function deteksiIntent(teks: string): Intent {
+  return semuaIntent(teks)[0] ?? 'tidak_paham'
+}
+
+/** Data yang dipakai untuk menjawab. Hanya bagian yang dibutuhkan intent yang diisi. */
+export type DataBot = {
+  namaDepan: string
+  f?: Forecast
+  wallets?: { nama: string; saldo: number }[]
+  /** pengeluaran terbesar bulan ini */
+  kategoriTeratas?: { kategori: string; total: number; totalKeluar: number } | null
+  utang?: { piutangTotal: number; piutangN: number; utangTotal: number; utangN: number }
+  gamify?: { level: number; levelNama: string; poin: number; streak: number; badgeDapat: number; badgeTotal: number }
+  /** hanya diisi untuk jawaban AI: perbandingan bulan ini vs bulan lalu */
+  bulanan?: {
+    masuk: number
+    keluar: number
+    keluarBulanLalu: number
+    perKategori: { kategori: string; total: number }[]
+    perKategoriBulanLalu: { kategori: string; total: number }[]
+  }
+}
+
+const TIPS: Record<string, string> = {
+  'Makan & Minum': 'Coba bawa bekal 2–3 kali seminggu atau batasi jajan kopi.',
+  Transportasi: 'Gabungkan perjalanan atau pakai transportasi umum untuk rute rutin.',
+  Hiburan: 'Tentukan jatah hiburan per minggu dan catat setiap kali dipakai.',
+  'Kos / Sewa': 'Ini biaya tetap, jadi fokuskan penghematan di kategori lain.',
+}
+
+export function buatJawaban(intent: Intent, d: DataBot): string {
+  switch (intent) {
+    case 'saldo': {
+      const baris = (d.wallets ?? []).map((w) => `• ${w.nama}: ${rupiah(w.saldo)}`)
+      return `Total saldomu **${rupiah(d.f?.saldo ?? 0)}**.\n${baris.join('\n')}`
+    }
+    case 'habis': {
+      const f = d.f!
+      if (f.burn <= 0) return 'Belum ada pengeluaran yang tercatat, jadi tanggal saldo habis belum bisa diprediksi.'
+      let s = `Dengan pengeluaran rata-rata **${rupiah(f.burn)}/hari**, saldomu diperkirakan habis **${tgl(f.habis!)}** (${f.runway} hari lagi).`
+      if (f.next) s += ` Pemasukan berikutnya ${tgl(f.next.tanggal_perkiraan)}, jadi statusmu **${f.status.toUpperCase()}**.`
+      if (f.status !== 'aman' && f.batasAman) s += ` Supaya aman, batasi pengeluaran maksimal **${rupiah(f.batasAman)}/hari**.`
+      return s
+    }
+    case 'tips': {
+      const k = d.kategoriTeratas
+      if (!k) return 'Belum ada pengeluaran bulan ini. Mulai catat dulu, nanti aku kasih saran berdasarkan datamu.'
+      const pct = Math.round((k.total / k.totalKeluar) * 100)
+      const tips = TIPS[k.kategori] ?? 'Coba tetapkan batas khusus untuk kategori ini setiap minggu.'
+      return `Bulan ini pengeluaran terbesarmu di **${k.kategori}**: ${rupiah(k.total)} (${pct}% dari total). ${tips}`
+    }
+    case 'burn': {
+      const f = d.f!
+      return `Burn rate-mu **${rupiah(f.burn)}/hari**, dihitung dari total pengeluaran ${f.hari} hari terakhir dibagi ${f.hari}. Transfer antar wallet tidak ikut dihitung.`
+    }
+    case 'utang': {
+      const u = d.utang!
+      if (u.piutangN + u.utangN === 0) return 'Tidak ada utang atau piutang yang belum lunas. Mantap!'
+      return `Piutang (teman ke kamu): **${rupiah(u.piutangTotal)}** dari ${u.piutangN} catatan.\n` +
+        `Utang (kamu ke teman): **${rupiah(u.utangTotal)}** dari ${u.utangN} catatan.\n` +
+        'Kirim pengingat lewat menu [Utang & Patungan](/utang).'
+    }
+    case 'badge': {
+      const g = d.gamify!
+      return `Kamu di **Level ${g.level} · ${g.levelNama}** (${g.poin} poin), streak **${g.streak} hari**, dan sudah dapat ${g.badgeDapat} dari ${g.badgeTotal} badge. Lihat detail di [Pencapaian](/pencapaian).`
+    }
+    case 'transfer':
+      return 'Untuk isi e-wallet dari rekening, catat sebagai **Transfer** di menu Transaksi. Cukup sekali catat, dan tidak dihitung sebagai pengeluaran sehingga burn rate tetap akurat.'
+    case 'struk':
+      return 'Saat mencatat transaksi, pilih **Foto struk** (JPG/PNG/WEBP, maks. 2 MB). Ikon struk akan muncul di riwayat dan bisa diklik untuk melihat fotonya.'
+    case 'catat':
+      return 'Buka menu [Transaksi](/transaksi#form), pilih jenis, isi nominal, kategori, dan tanggal, lalu Simpan. Wallet boleh dikosongkan, otomatis masuk ke "Utama".'
+    case 'sapa':
+      return `Halo ${d.namaDepan}! Mau cek saldo, kapan uang habis, atau minta tips hemat?`
+    default:
+      return 'Maaf, aku belum paham pertanyaan itu. Coba tanya soal **saldo**, **kapan uang habis**, **tips hemat**, **utang**, atau **pencapaian**.'
+  }
+}
+
+/** Data apa saja yang perlu diambil untuk intent ini (supaya query ke database seperlunya). */
+export function kebutuhanData(intent: Intent) {
+  return {
+    forecast: ['saldo', 'habis', 'burn', 'badge'].includes(intent),
+    wallets: intent === 'saldo',
+    laporan: intent === 'tips',
+    utang: intent === 'utang',
+    gamify: intent === 'badge',
+  }
+}
+
+/** Untuk jawaban AI: ambil semua data sekaligus supaya pertanyaan bebas bisa dijawab. */
+export const SEMUA_DATA = { forecast: true, wallets: true, laporan: true, utang: true, gamify: true }
